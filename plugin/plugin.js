@@ -261,6 +261,9 @@ export class TurnText {
     if (!this.allowed()) return { outcome: "cancelled" };
     const name = params?.toolCall?.name;
     const once = params?.options?.find((option) => option.kind === "allow_once");
+    if (typeof name === "string" && /^mcp_buzz_gbrain/i.test(name) &&
+        name !== "mcp_buzz_gbrain_search" && name !== "mcp_buzz_gbrain_get_page")
+      return { outcome: "cancelled" };
     if (typeof name === "string" && name.startsWith("mcp_buzz_") && once)
       return { outcome: "selected", optionId: once.optionId };
     return { outcome: "cancelled" };
@@ -317,6 +320,37 @@ export function remotePrompt(agent, conversation, saved) {
   return lines.join("\n");
 }
 
+export function readerIdentity(agents, key) {
+  try {
+    const current = agents.snapshot().running.find(a => a.key === key);
+    if (current?.type === "carlomanuali.antigravity/gemini" && /^[a-f0-9]{64}$/.test(current.pubkey) &&
+        typeof current.relay === "string" && current.relay.startsWith("wss://"))
+      return { pubkey: current.pubkey, relay: current.relay };
+  } catch { /* No current agent. */ }
+  return null;
+}
+
+async function configuredReads(host, identity) {
+  if (identity) {
+    try {
+      const probe = await host.runCommand("gbrain-read", JSON.stringify({ identity }));
+      if (probe && JSON.parse(probe) === true) return GB_READS;
+    } catch { /* Optional bridge unavailable. */ }
+  }
+  return [];
+}
+
+const GB_READS = [
+  { name: "gbrain_search", description: "Search GBrain using your read-only grant.",
+    inputSchema: { type: "object", required: ["query"], properties: {
+      query: { type: "string" }, source_id: { type: "string" }, limit: { type: "integer" },
+    } } },
+  { name: "gbrain_get_page", description: "Read a GBrain page by slug using your read-only grant.",
+    inputSchema: { type: "object", required: ["slug"], properties: {
+      slug: { type: "string" }, source_id: { type: "string" },
+    } } },
+];
+
 const COMPOSIO_TOOLS = Object.freeze([
   {
     name: "composio_connections",
@@ -371,7 +405,7 @@ const READ_ONLY_BUZZ_TOOLS = new Set([
  * change to the setting reaches sessions that are already open. `active()`
  * is asked at each tool call too: false outside a current, running turn
  * (after Stop, after the answer, or before the next mention). */
-export function mcpHandler(buzz, host, session, allowWrites = false, active = () => true) {
+export function mcpHandler(buzz, host, session, allowWrites = false, active = () => true, reader = () => null) {
   const writable = typeof allowWrites === "function" ? allowWrites : () => allowWrites === true;
   return async (message) => {
     const method = message?.method;
@@ -380,7 +414,7 @@ export function mcpHandler(buzz, host, session, allowWrites = false, active = ()
       const response = await buzz(message);
       const tools = response?.result?.tools;
       if (Array.isArray(tools))
-        return { ...response, result: { ...response.result, tools: [...tools, ...COMPOSIO_TOOLS] } };
+        return { ...response, result: { ...response.result, tools: [...tools, ...COMPOSIO_TOOLS, ...await configuredReads(host, reader())] } };
       return response;
     }
     if (method !== "tools/call") return buzz(message);
@@ -391,6 +425,19 @@ export function mcpHandler(buzz, host, session, allowWrites = false, active = ()
       result: { content: [{ type: "text", text: error }], isError: true },
     });
     if (!active()) return failure("No Gemini turn is running, so this tool call is refused.");
+    if (typeof name === "string" && /^gbrain/i.test(name)) {
+      const identity = reader();
+      if (!identity || !GB_READS.some(tool => tool.name === name) ||
+          !args || typeof args !== "object" || Array.isArray(args))
+        return failure("GBrain read refused.");
+      try {
+        const result = JSON.parse(await host.runCommand("gbrain-read", JSON.stringify({ identity, name, arguments: args })));
+        const now = reader();
+        if (active() && now?.pubkey === identity.pubkey && now.relay === identity.relay && Array.isArray(result?.content))
+          return { jsonrpc: "2.0", id, result };
+      } catch { /* Keep host diagnostics private. */ }
+      return failure("GBrain read unavailable.");
+    }
     if (!writable()) {
       // Composio cannot say which actions only read, so none run here.
       if (name === "composio_execute") {
@@ -464,6 +511,7 @@ export class GeminiRuntime {
     /** `limits.current(agentKey)` gives the agent's config as saved now, so a
      * turn that waited behind another runs on the latest settings. */
     this.current = limits.current;
+    this.reader = limits.reader;
     /** agent key -> { process, sessions: Map<conversation key, session>,
      *  chains: Map<conversation key, Promise>, busy, idle } */
     this.agents = new Map();
@@ -644,6 +692,7 @@ export class GeminiRuntime {
             buzzTools, this.host, () => session,
             () => session?.allowWrites === true,
             () => session?.live?.() === true,
+            () => this.reader?.(agent.key),
           )),
           control, process, this.startMs, "start tools",
         );
@@ -930,6 +979,7 @@ export function apply(ctx) {
   // Register the type even while the host is still exposing desktop services.
   // A missing process or harness service will then be reported by a turn.
   const runtime = new GeminiRuntime(host, agents.harness, {
+    reader: (key) => readerIdentity(agents, key),
     current: (key) => {
       try {
         return agents.snapshot?.().running?.find((agent) => agent.key === key)?.config;
